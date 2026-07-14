@@ -1,0 +1,5 @@
+{
+  "exit": 0,
+  "stdout": "out1\nout2\n",
+  "stderr": "cat: missing_file.txt: No such file or directory\n"
+}
