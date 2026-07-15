@@ -293,6 +293,29 @@ func TestCp(t *testing.T) {
 	}
 }
 
+func TestCpDeepTree(t *testing.T) {
+	// copyDir walks the tree with an explicit stack (not recursion), so a deeply
+	// nested source cannot overflow the goroutine stack; verify the iterative walk
+	// still copies every file at every depth. 1000 levels is well within the FS's
+	// path-depth cap and shallow enough to stay fast.
+	fs := seed(nil)
+	deep := "/src" + strings.Repeat("/a", 1000)
+	if err := fs.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = fs.WriteFile(deep+"/leaf", []byte("Z"), 0o644)
+	_ = fs.WriteFile("/src/top", []byte("T"), 0o644) // a file at the shallow level too
+	if _, errb, code := runCmd(Cp, fs, "/", "", "-r", "src", "dst"); code != 0 {
+		t.Fatalf("cp -r deep tree: code=%d err=%q", code, errb)
+	}
+	if data, _ := fs.ReadFile("/dst" + strings.Repeat("/a", 1000) + "/leaf"); string(data) != "Z" {
+		t.Errorf("deepest leaf not copied")
+	}
+	if data, _ := fs.ReadFile("/dst/top"); string(data) != "T" {
+		t.Errorf("shallow file not copied")
+	}
+}
+
 func TestMv(t *testing.T) {
 	fs := seed(map[string]string{"/a": "A", "/b": "B"})
 	_ = fs.Mkdir("/out", 0o755)

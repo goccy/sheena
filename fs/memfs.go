@@ -6,6 +6,7 @@ import (
 	iofs "io/fs"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,7 +22,26 @@ var (
 	errFileTooLarge = errors.New("file too large")
 	errNoSpace      = errors.New("no space left on device")
 	errBadFD        = errors.New("bad file descriptor")
+	errPathTooDeep  = errors.New("path nested too deeply")
 )
+
+// maxPathDepth bounds the number of components in a path that creates its whole
+// ancestor chain (mkdir -p / cp -r / tar). The filesystem stores nodes in a flat
+// map keyed by full path, so creating N nested directories is inherently O(N^2)
+// (each of the N ancestor keys is up to O(N) long to hash and store). A
+// pathologically deep path (a crafted tar entry or a huge mkdir -p argument)
+// would otherwise let a single call — which continues on a detached goroutine
+// past the call's timeout — burn CPU and memory unbounded. 4096 is far beyond any
+// real directory nesting (a POSIX PATH_MAX is 4096 *bytes*), so this never limits
+// a genuine workload.
+const maxPathDepth = 4096
+
+// tooDeep reports whether a cleaned, rooted path nests more than maxPathDepth
+// components. Gating every directory-creating operation (mkdir, mkdir -p, and a
+// rename that moves a subtree deeper) keeps a whole-FS invariant — no node is
+// ever deeper than maxPathDepth — so that recursive tree walkers (cp -r, ls -R,
+// find, ...) can never recurse deep enough to overflow the goroutine stack.
+func tooDeep(p string) bool { return strings.Count(p, "/") > maxPathDepth }
 
 // defaultMaxFileBytes bounds a single in-memory file when no explicit
 // MaxFileBytes is configured: a safety-net backstop that keeps a sparse write (a
@@ -97,13 +117,34 @@ func (m *MemFS) mkdirAll(p string, perm iofs.FileMode) error {
 		}
 		return nil
 	}
-	parent := path.Dir(p)
-	if parent != p {
-		if err := m.mkdirAll(parent, perm); err != nil {
-			return err
-		}
+	// Reject a pathologically deep path before creating any node, so a huge
+	// mkdir -p / cp -r / tar path cannot drive the O(n^2) chain creation (see
+	// maxPathDepth). Counting is a single O(len) pass over the already-cleaned p.
+	if tooDeep(p) {
+		return pathErr("mkdir", p, errPathTooDeep)
 	}
-	m.nodes[p] = &memNode{mode: iofs.ModeDir | perm, modTime: time.Now()}
+	// Collect p and its ancestors leaf-first, then create them root-first
+	// iteratively. Recursing one frame per path segment would overflow the
+	// goroutine stack on a pathologically deep path (a crafted tar entry,
+	// mkdir -p, or cp -r) — a fatal runtime throw that recover cannot catch.
+	chain := []string{p}
+	for cur := p; ; {
+		parent := path.Dir(cur)
+		if parent == cur {
+			break
+		}
+		chain = append(chain, parent)
+		cur = parent
+	}
+	for _, dir := range slices.Backward(chain) {
+		if n, ok := m.nodes[dir]; ok {
+			if !n.isDir() {
+				return pathErr("mkdir", dir, errNotDir)
+			}
+			continue
+		}
+		m.nodes[dir] = &memNode{mode: iofs.ModeDir | perm, modTime: time.Now()}
+	}
 	return nil
 }
 
@@ -277,6 +318,11 @@ func (m *MemFS) Mkdir(name string, perm iofs.FileMode) error {
 	if _, ok := m.nodes[p]; ok {
 		return pathErr("mkdir", name, iofs.ErrExist)
 	}
+	// Bound directory depth so a tree built one level at a time (mkdir /a;
+	// mkdir /a/a; …) cannot grow deep enough for a recursive walker to overflow.
+	if tooDeep(p) {
+		return pathErr("mkdir", name, errPathTooDeep)
+	}
 	if pn, ok := m.nodes[path.Dir(p)]; !ok || !pn.isDir() {
 		return pathErr("mkdir", name, iofs.ErrNotExist)
 	}
@@ -361,10 +407,22 @@ func (m *MemFS) Rename(oldpath, newpath string) error {
 	}
 	if n.isDir() {
 		oldPrefix := op + "/"
+		// Moving a subtree re-roots every node under np; if np is deeper than op
+		// this deepens the whole subtree, so a chain of renames could push nodes
+		// past maxPathDepth (and O(n^2) re-keying memory). Reject before mutating
+		// if the moved root or its deepest re-keyed child would exceed the cap,
+		// keeping the invariant.
+		if tooDeep(np) {
+			return pathErr("rename", newpath, errPathTooDeep)
+		}
+		depthDelta := strings.Count(np, "/") - strings.Count(op, "/")
 		var keys []string
 		for k := range m.nodes {
 			if strings.HasPrefix(k, oldPrefix) {
 				keys = append(keys, k)
+				if strings.Count(k, "/")+depthDelta > maxPathDepth {
+					return pathErr("rename", newpath, errPathTooDeep)
+				}
 			}
 		}
 		for _, k := range keys {

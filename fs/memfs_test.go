@@ -184,6 +184,61 @@ func TestMemFSMkdirAndErrors(t *testing.T) {
 	}
 }
 
+func TestMemFSDeepPathBounded(t *testing.T) {
+	m := NewMemFS()
+	// A path far deeper than maxPathDepth is rejected before creating any node, so
+	// a huge mkdir -p / cp -r / tar path cannot drive the O(n^2) flat-map chain
+	// creation (which, recursively, also overflowed the goroutine stack — a fatal
+	// runtime throw recover cannot catch).
+	deep := "/" + strings.Repeat("a/", 5_000_000) + "a"
+	before := len(m.nodes)
+	if err := m.MkdirAll(deep, 0o755); !errors.Is(err, errPathTooDeep) {
+		t.Fatalf("deep path: want errPathTooDeep, got %v", err)
+	}
+	if len(m.nodes) != before {
+		t.Errorf("rejected deep path created %d nodes, want 0", len(m.nodes)-before)
+	}
+	// A path at the limit still succeeds and creates the whole chain.
+	ok := "/" + strings.Repeat("a/", maxPathDepth-2) + "a"
+	if err := m.MkdirAll(ok, 0o755); err != nil {
+		t.Fatalf("path at the depth limit should succeed: %v", err)
+	}
+	if info, err := m.Stat(ok); err != nil || !info.IsDir() {
+		t.Errorf("deep-but-ok leaf not created: info=%v err=%v", info, err)
+	}
+}
+
+func TestMemFSDepthInvariant(t *testing.T) {
+	// No node may exceed maxPathDepth, so no route builds a tree deep enough for a
+	// recursive walker (cp -r, ls -R, find) to overflow the stack.
+	m := NewMemFS()
+	atCap := "/" + strings.Repeat("a/", maxPathDepth-1) + "a" // exactly maxPathDepth components
+	if err := m.MkdirAll(atCap, 0o755); err != nil {
+		t.Fatalf("mkdir -p at the cap should succeed: %v", err)
+	}
+	// Building one level at a time past the cap is rejected too (single mkdir).
+	if err := m.Mkdir(atCap+"/x", 0o755); !errors.Is(err, errPathTooDeep) {
+		t.Errorf("mkdir past cap: want errPathTooDeep, got %v", err)
+	}
+
+	// A rename that would re-root a subtree past the cap is rejected, leaving the
+	// source intact; a shallow rename still works.
+	m2 := NewMemFS()
+	_ = m2.MkdirAll("/src/a/b", 0o755)
+	deep := "/" + strings.Repeat("t/", maxPathDepth-1) + "t"
+	_ = m2.MkdirAll(deep, 0o755)
+	if err := m2.Rename("/src", deep+"/src"); !errors.Is(err, errPathTooDeep) {
+		t.Errorf("rename deepening past cap: want errPathTooDeep, got %v", err)
+	}
+	if _, err := m2.Stat("/src/a/b"); err != nil {
+		t.Errorf("rejected rename should leave the source intact: %v", err)
+	}
+	_ = m2.MkdirAll("/dst", 0o755)
+	if err := m2.Rename("/src", "/dst/src"); err != nil {
+		t.Errorf("shallow rename should work: %v", err)
+	}
+}
+
 func TestMemFSRemove(t *testing.T) {
 	m := NewMemFS(WithFiles(map[string]string{"/d/a": "1", "/d/b": "2", "/f": "x"}))
 	if err := m.Remove("/f"); err != nil {

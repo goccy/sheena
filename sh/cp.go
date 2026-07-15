@@ -95,16 +95,38 @@ func copyDir(ec *ExecContext, src, dst string, recursive bool) error {
 	if isSelfOrDescendant(dst, src) {
 		return fmt.Errorf("cannot copy a directory, '%s', into itself, '%s'", src, dst)
 	}
-	if err := ec.FS.MkdirAll(dst, 0o755); err != nil {
-		return err
-	}
-	entries, err := ec.FS.ReadDir(src)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if err := copyPath(ec, path.Join(src, e.Name()), path.Join(dst, e.Name()), recursive); err != nil {
+	// Walk the tree iteratively with an explicit stack; recursing one frame per
+	// directory level would overflow the goroutine stack on a pathologically deep
+	// source tree — a fatal runtime throw that recover cannot catch.
+	type dir struct{ src, dst string }
+	stack := []dir{{src, dst}}
+	for len(stack) > 0 {
+		d := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if err := ec.FS.MkdirAll(d.dst, 0o755); err != nil {
 			return err
+		}
+		entries, err := ec.FS.ReadDir(d.src)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			cs, cd := path.Join(d.src, e.Name()), path.Join(d.dst, e.Name())
+			info, err := ec.FS.Stat(cs)
+			if err != nil {
+				return fmt.Errorf("cannot stat '%s': %s", cs, errMsg(err))
+			}
+			if info.IsDir() {
+				stack = append(stack, dir{cs, cd})
+				continue
+			}
+			data, err := ec.FS.ReadFile(cs)
+			if err != nil {
+				return err
+			}
+			if err := ec.FS.WriteFile(cd, data, info.Mode().Perm()); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
