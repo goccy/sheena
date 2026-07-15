@@ -293,6 +293,19 @@ func TestCp(t *testing.T) {
 	}
 }
 
+func TestSedScriptTooLarge(t *testing.T) {
+	// A deeply nested { } script would overflow sed's recursive block parser (a
+	// fatal stack overflow recover cannot catch); it must be rejected pre-parse.
+	big := strings.Repeat("{", 100000) + "p" + strings.Repeat("}", 100000)
+	if _, errb, code := runCmd(Sed, seed(nil), "/", "x\n", big); code == 0 || !strings.Contains(errb, "too large") {
+		t.Errorf("oversized sed script: code=%d err=%q", code, errb)
+	}
+	// A normal script still runs.
+	if out, _, code := runCmd(Sed, seed(nil), "/", "aaa\n", "s/a/b/"); code != 0 || out != "baa\n" {
+		t.Errorf("normal sed: out=%q code=%d", out, code)
+	}
+}
+
 func TestCpDeepTree(t *testing.T) {
 	// copyDir walks the tree with an explicit stack (not recursion), so a deeply
 	// nested source cannot overflow the goroutine stack; verify the iterative walk

@@ -95,6 +95,19 @@ func TestAwkName(t *testing.T) {
 	}
 }
 
+func TestAwkProgramTooLarge(t *testing.T) {
+	// A deeply nested program would overflow goawk's recursive-descent parser (a
+	// fatal stack overflow recover cannot catch); it must be rejected pre-parse.
+	big := "BEGIN{print " + strings.Repeat("(", 100000) + "1" + strings.Repeat(")", 100000) + "}"
+	if _, errb, code := run(seed(), "/", "", big); code == 0 || !strings.Contains(errb, "too large") {
+		t.Errorf("oversized awk program: code=%d err=%q", code, errb)
+	}
+	// A normal program still runs.
+	if out, _, code := run(seed(), "/", "", "BEGIN{print 6*7}"); code != 0 || strings.TrimSpace(out) != "42" {
+		t.Errorf("normal awk: out=%q code=%d", out, code)
+	}
+}
+
 func TestAwkProgramAndFlags(t *testing.T) {
 	if out, _, _ := run(seed(), "/", "", "{print $2}", "f"); out != "alice\nbob\n" {
 		t.Errorf("awk = %q", out)

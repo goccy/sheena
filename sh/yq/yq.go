@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 
@@ -60,6 +61,16 @@ func (yqCmd) Run(ec *sh.ExecContext) error {
 		return ec.Fail(2, "yq: error: %v\n", derr)
 	}
 
+	// Reject a document that expands to too many nodes (an anchor/alias bomb)
+	// before gojq processing or json emit re-expands the shared references into an
+	// exponential, un-cancellable allocation.
+	for _, doc := range docs {
+		budget := maxYAMLNodes
+		if !yamlNodeWithinBudget(doc, &budget) {
+			return ec.Fail(2, "yq: error: document expands too many nodes (limit %d)\n", maxYAMLNodes)
+		}
+	}
+
 	status := 0
 	for _, doc := range docs {
 		iter := code.RunWithContext(ec.Ctx, doc)
@@ -81,7 +92,26 @@ func (yqCmd) Run(ec *sh.ExecContext) error {
 	return sh.Exit(status)
 }
 
+// maxYAMLFlowDepth bounds flow-collection nesting ("[" and "{"). go-yaml builds
+// the whole node tree in its parser before its own decode-depth guard runs, and
+// that parser's memory is superlinear in nesting depth, so a deeply nested flow
+// document (e.g. "["×100000) exhausts host memory — an uncatchable OOM that no
+// timeout or recover can stop. The nesting depth is at most the input length; a
+// pre-parse scan bounds it. 1000 is far beyond any real document.
+const maxYAMLFlowDepth = 1000
+
+// maxYAMLNodes bounds the expanded node count of a decoded document. YAML
+// anchors/aliases decode to SHARED references (cheap), but emitting the document
+// (json.Marshal, which is not cancellable) re-expands every shared node per
+// reference path, so a tiny "billion laughs" document explodes exponentially. A
+// budgeted walk rejects such a document before it is processed or emitted, while
+// staying bounded itself (it stops at the budget).
+const maxYAMLNodes = 1 << 24
+
 func decodeYAML(data []byte) ([]any, error) {
+	if err := checkYAMLFlowDepth(data); err != nil {
+		return nil, err
+	}
 	var docs []any
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	for {
@@ -95,6 +125,80 @@ func decodeYAML(data []byte) ([]any, error) {
 		docs = append(docs, v)
 	}
 	return docs, nil
+}
+
+// checkYAMLFlowDepth rejects input whose flow-collection nesting exceeds the cap.
+// It skips quoted scalars so their literal brackets are neither counted nor able
+// to hide structural depth, and clamps at zero so a stray "]" cannot mask a later
+// deep nest.
+func checkYAMLFlowDepth(data []byte) error {
+	depth, maxDepth := 0, 0
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '"', '\'':
+			i = skipQuotedScalar(data, i)
+		case '[', '{':
+			if depth++; depth > maxDepth {
+				maxDepth = depth
+			}
+		case ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	if maxDepth > maxYAMLFlowDepth {
+		return fmt.Errorf("input nests flow collections too deeply (%d; limit %d)", maxDepth, maxYAMLFlowDepth)
+	}
+	return nil
+}
+
+// skipQuotedScalar returns the index of the closing quote of the quoted scalar
+// starting at data[i] (a '"' or '\”), so a range loop's i++ steps past it.
+// A double-quoted scalar honors backslash escapes; a single-quoted one treats ”
+// as an escaped quote. An unterminated scalar consumes the rest of the input.
+func skipQuotedScalar(data []byte, i int) int {
+	q := data[i]
+	for i++; i < len(data); i++ {
+		switch {
+		case q == '"' && data[i] == '\\':
+			i++ // skip the escaped character
+		case data[i] != q:
+			// keep scanning
+		case q == '\'' && i+1 < len(data) && data[i+1] == '\'':
+			i++ // an escaped '' inside a single-quoted scalar
+		default:
+			return i
+		}
+	}
+	return len(data) - 1
+}
+
+// yamlNodeWithinBudget walks v, decrementing *budget per node, and reports false
+// once the budget is exhausted — i.e. the document (after alias expansion) is too
+// large to process or emit safely. It follows shared alias references as separate
+// nodes, so a "billion laughs" document exhausts the budget quickly; the walk is
+// bounded by the budget even on a cyclic structure.
+func yamlNodeWithinBudget(v any, budget *int) bool {
+	if *budget <= 0 {
+		return false
+	}
+	*budget--
+	switch t := v.(type) {
+	case map[string]any:
+		for _, e := range t {
+			if !yamlNodeWithinBudget(e, budget) {
+				return false
+			}
+		}
+	case []any:
+		for _, e := range t {
+			if !yamlNodeWithinBudget(e, budget) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func emit(ec *sh.ExecContext, v any, jsonOut bool) error {

@@ -99,6 +99,35 @@ func isHostDirPragma(stmt string) bool {
 		strings.Contains(lower, "data_store_directory")
 }
 
+// setsTempStoreUnsafe reports whether stmt is a PRAGMA that changes temp_store to
+// anything other than MEMORY. The sandbox opens the connection with
+// temp_store=MEMORY so temporary tables and sort/spill data never touch the host
+// filesystem, but that default is trivially overridden by a later guest
+// "PRAGMA temp_store = FILE", which makes SQLite spill to a real host temp file.
+// A bare "PRAGMA temp_store" query (no assignment) is read-only and permitted.
+func setsTempStoreUnsafe(stmt string) bool {
+	lower := strings.ToLower(strings.TrimSpace(stmt))
+	if !strings.HasPrefix(lower, "pragma") {
+		return false
+	}
+	idx := strings.Index(lower, "temp_store")
+	if idx < 0 || strings.HasPrefix(lower[idx:], "temp_store_directory") {
+		return false
+	}
+	// Strip the set operator ("= value" or "(value)"); what remains is the value.
+	after := strings.TrimSpace(lower[idx+len("temp_store"):])
+	after = strings.TrimSpace(strings.TrimLeft(after, "=("))
+	if after == "" || after == ";" {
+		return false // bare query, read-only
+	}
+	val := after
+	if i := strings.IndexAny(val, " )\t;"); i >= 0 {
+		val = val[:i]
+	}
+	// SQLite temp_store: 0/DEFAULT, 1/FILE spill to disk; only 2/MEMORY is safe.
+	return val != "memory" && val != "2"
+}
+
 func toStrings(cells []any) []string {
 	out := make([]string, len(cells))
 	for i, c := range cells {

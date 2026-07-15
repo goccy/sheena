@@ -62,6 +62,27 @@ func TestSqliteDirPragmaBlocked(t *testing.T) {
 	}
 }
 
+func TestSqliteTempStoreBlocked(t *testing.T) {
+	// temp_store=FILE (or 1/DEFAULT/0) would spill temp/sort data to a real host
+	// temp file, escaping the sandbox; only MEMORY is permitted.
+	for _, stmt := range []string{
+		"PRAGMA temp_store = FILE",
+		"pragma temp_store=1",
+		"PRAGMA temp_store(FILE)",
+		"PRAGMA temp_store = FILE -- MEMORY",
+	} {
+		if _, e, code := run(nil, "", ":memory:", stmt); code == 0 {
+			t.Errorf("%q should be refused (stderr=%q)", stmt, e)
+		}
+	}
+	// MEMORY and a bare read-only query are fine.
+	for _, stmt := range []string{"PRAGMA temp_store = MEMORY", "PRAGMA temp_store"} {
+		if _, e, code := run(nil, "", ":memory:", stmt); code != 0 {
+			t.Errorf("%q should be allowed (stderr=%q)", stmt, e)
+		}
+	}
+}
+
 // TestSqliteAttachBlocked confirms ATTACH DATABASE cannot reach the host
 // filesystem: it must fail, and no host file may be created — whether the target
 // is an absolute host path or a path relative to the host working directory.

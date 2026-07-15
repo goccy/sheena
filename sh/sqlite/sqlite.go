@@ -141,6 +141,9 @@ func runSQL(ec *sh.ExecContext, conn *sql.Conn, sqlText string, o sqliteOpts) er
 		if isHostDirPragma(stmt) {
 			return errors.New("PRAGMA temp_store_directory/data_store_directory is not permitted in the sandbox")
 		}
+		if setsTempStoreUnsafe(stmt) {
+			return errors.New("PRAGMA temp_store may only be MEMORY in the sandbox")
+		}
 		if returnsRows(stmt) {
 			if err := queryStmt(ec, conn, stmt, o); err != nil {
 				return err

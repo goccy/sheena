@@ -3,6 +3,7 @@ package yq_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,6 +11,49 @@ import (
 	"github.com/goccy/sheena/sh"
 	"github.com/goccy/sheena/sh/yq"
 )
+
+func TestYqBombs(t *testing.T) {
+	// Deep flow nesting drives go-yaml's parser into superlinear memory (an
+	// uncatchable OOM); it must be rejected pre-parse.
+	deep := strings.Repeat("[", 5000) + strings.Repeat("]", 5000)
+	if _, e, code := run(fs.Mem(), deep, "."); code == 0 || !strings.Contains(e, "deeply") {
+		t.Errorf("deep flow nesting: code=%d err=%q", code, e)
+	}
+	// An anchor/alias "billion laughs" expands exponentially when emitted; it must
+	// be rejected before processing.
+	var b strings.Builder
+	b.WriteString("a0: &a0 \"x\"\n")
+	for i := 1; i <= 25; i++ {
+		fmt.Fprintf(&b, "a%d: &a%d [", i, i)
+		for j := range 10 {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "*a%d", i-1)
+		}
+		b.WriteString("]\n")
+	}
+	if _, e, code := run(fs.Mem(), b.String(), "."); code == 0 || !strings.Contains(e, "too many nodes") {
+		t.Errorf("billion laughs: code=%d err=%q", code, e)
+	}
+	// Brackets inside quoted scalars are literal, not structural, so a document
+	// whose quoted values hold thousands of brackets must still decode — including
+	// the escape forms (\" in a double-quoted scalar, '' in a single-quoted one),
+	// which the depth scanner must skip over.
+	esc := "d1: \"a\\\"b" + strings.Repeat("[", 2000) + "\"\n" +
+		"d2: 'c''d" + strings.Repeat("]", 2000) + "'\n"
+	if _, _, code := run(fs.Mem(), esc, "."); code != 0 {
+		t.Errorf("quoted scalars with escaped quotes and brackets should decode: code=%d", code)
+	}
+	// A nested map/sequence document decodes and passes the node-budget walk.
+	if _, _, code := run(fs.Mem(), "a:\n  b: [1, 2]\n  c: {x: y}\n", "."); code != 0 {
+		t.Errorf("nested document should decode: code=%d", code)
+	}
+	// A normal document still works.
+	if out, _, code := run(fs.Mem(), "name: test\n", ".name"); code != 0 || !strings.Contains(out, "test") {
+		t.Errorf("normal yq: out=%q code=%d", out, code)
+	}
+}
 
 func run(fsys fs.FS, stdin string, args ...string) (string, string, int) {
 	var out, errb strings.Builder

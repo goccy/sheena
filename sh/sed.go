@@ -15,6 +15,12 @@ import (
 // extended).
 type sedCommand struct{}
 
+// maxSedScriptBytes bounds the sed script text: the { } block parser and the
+// runtime applier both recurse once per nesting level with no depth limit, so the
+// recursion depth is at most the script length. 64 KiB is far beyond any real sed
+// script yet keeps the goroutine-stack usage safe.
+const maxSedScriptBytes = 1 << 16
+
 func (sedCommand) Name() string { return "sed" }
 
 type sedCmd struct {
@@ -88,6 +94,14 @@ func (sedCommand) Run(ec *ExecContext) error {
 		operands = operands[1:]
 	}
 
+	// parseSedScript/applySedCmds recurse once per nested { } block with no depth
+	// limit, so a deeply nested script overflows the goroutine stack — a fatal
+	// runtime throw recover cannot catch. The block-nesting depth is at most the
+	// script length, so bound the script size; 64 KiB is far beyond any real sed
+	// script yet keeps the parse/apply recursion safe.
+	if len(script) > maxSedScriptBytes {
+		return ec.Fail(2, "sed: script too large (%d bytes; limit %d)\n", len(script), maxSedScriptBytes)
+	}
 	// sed's default dialect is basic (BRE); -E/-r select extended (RE2 native).
 	extended := o.set['E'] || o.set['r']
 	cmds, perr := parseSedScript(script, extended)

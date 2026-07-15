@@ -150,6 +150,13 @@ func (a *Access) anyAllowsPort(port int) bool {
 // port, so a port-scoped deny is enforced conservatively at the host level (fail
 // closed). A purely method-scoped deny is HTTP-specific and does not apply to a
 // raw socket, which carries no HTTP method.
+//
+// Port scoping on the ALLOW side has a known limitation on this path: the dial
+// callback has no host, so [Access.CheckDial] checks the port against the union
+// of all allow rules (see its doc). With a single port-scoped allow rule the port
+// is still enforced exactly; only a policy with multiple allow rules of differing
+// ports can let one allowed host be reached on another allowed host's port. The
+// HTTP path is unaffected (host+port+method are matched jointly per rule).
 func (a *Access) AllowsSocketHost(host string) bool {
 	if a == nil {
 		return false

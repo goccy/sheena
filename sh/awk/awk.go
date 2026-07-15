@@ -16,6 +16,12 @@ import (
 
 type awkCmd struct{}
 
+// maxProgramBytes bounds the awk program text. goawk's recursive-descent parser
+// recurses once per nested bracket with no depth limit, so the nesting depth (and
+// thus the parse recursion) is at most the program length; 64 KiB is far beyond
+// any real awk program yet keeps the goroutine-stack usage safe.
+const maxProgramBytes = 1 << 16
+
 func (awkCmd) Name() string { return "awk" }
 
 // awkArgs holds the parsed awk options and operands.
@@ -49,6 +55,14 @@ func (awkCmd) Run(ec *sh.ExecContext) error {
 		src, files = files[0], files[1:]
 	}
 
+	// goawk's recursive-descent parser recurses once per nested '(' / '{' with no
+	// depth limit, so a deeply nested program overflows the goroutine stack — a
+	// fatal runtime throw recover cannot catch. The nesting depth is at most the
+	// program length, so bounding the program size bounds the recursion. 64 KiB is
+	// far beyond any real awk program yet keeps the parse depth safe.
+	if len(src) > maxProgramBytes {
+		return ec.Fail(2, "awk: program too large (%d bytes; limit %d)\n", len(src), maxProgramBytes)
+	}
 	prog, err := parser.ParseProgram([]byte(src), nil)
 	if err != nil {
 		return ec.Fail(2, "awk: %v\n", err)
