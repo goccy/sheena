@@ -1,0 +1,5 @@
+{
+  "exit": 0,
+  "stdout": "FOO=1\nbar=2\nFOO=3\nb b b\n",
+  "stderr": ""
+}

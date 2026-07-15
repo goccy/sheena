@@ -1,0 +1,5 @@
+{
+  "exit": 0,
+  "stdout": "sum=15\nbase=sheena ext=gz\ncat meows\ndog barks\nfish is quiet\n",
+  "stderr": ""
+}

@@ -1,0 +1,176 @@
+# golangci-lint v2 configuration for sheena.
+#
+# Philosophy: maximum strictness. We enable EVERY linter (`default: all`) and
+# only disable the few that are deprecated or fundamentally at odds with a
+# deliberate design decision in sheena. This mirrors the "enable-all-then-prune"
+# approach used by strict Go projects (e.g. the golangci-lint repo itself and the
+# ccoVeille reference configs).
+#
+# Run via: make lint  (=> go tool -modfile=tools.mod golangci-lint run ./...)
+
+version: "2"
+
+run:
+  go: "1.25.0"
+  tests: true
+  timeout: 5m
+
+linters:
+  default: all
+
+  disable:
+    # --- deprecated: superseded by a newer linter (avoid running both) ---
+    - wsl        # replaced by wsl_v5
+    - gomodguard # replaced by gomodguard_v2
+
+    # --- disabled because they conflict with a deliberate sheena design ---
+    - ireturn      # sheena intentionally returns interfaces (fs.FS, tools.Command)
+                   # as its core API; ireturn fights that on purpose.
+    - exhaustruct  # impractical for the large Policy/Config option structs where
+                   # partial initialization with defaults is the intended pattern.
+                   # Re-enable per-type via its `include` list if a struct needs it.
+    - depguard     # no import-restriction policy defined yet; enable once we want
+                   # to forbid specific imports (e.g. ban `os` inside tools/).
+    - containedctx # ExecContext deliberately bundles the call's context with its
+                   # other scoped resources (mirrors just-bash's ctx object).
+    - interfacebloat # fs.FS deliberately mirrors io/fs plus write methods (>10).
+    - funcorder    # helpers are grouped next to related methods for readability.
+
+    # --- stylistic / high-noise linters that fight gofumpt or idiomatic Go ---
+    - wsl_v5     # blank-line placement; gofumpt already governs formatting.
+    - nlreturn   # mandatory blank line before return; same reason.
+    - noinlineerr # forbids `if err := f(); err != nil`, a core Go idiom.
+    - err113     # command diagnostics are formatted for humans, not errors.Is.
+    - wrapcheck  # sheena returns io/fs errors directly so callers can errors.Is.
+    - mnd        # exit codes and buffer sizes are inherent to coreutils semantics.
+    - paralleltest # not every test benefits from t.Parallel; opt in where useful.
+    - testpackage  # internal test packages are used deliberately to cover unexported code.
+    - varnamelen  # short names (p []byte, o opts, e entry) are idiomatic in this code.
+    - gochecknoglobals # commands are exposed as package-level values (var sh.Cat …)
+                       # so callers opt in by type and unused ones are DCE'd; that is
+                       # the intended API, not an accidental global.
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+    govet:
+      # Default analyzers plus shadow; fieldalignment and the inline analyzer
+      # are intentionally left off (too pedantic for this codebase).
+      enable:
+        - shadow
+    staticcheck:
+      checks:
+        - all
+    revive:
+      severity: warning
+      rules:
+        - name: exported
+        - name: var-naming
+        - name: package-comments
+        - name: unreachable-code
+        - name: error-return
+        - name: error-naming
+        - name: if-return
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: unnecessary-stmt
+        - name: superfluous-else
+        - name: unexported-return
+    gosec:
+      # md5sum/sha1sum are coreutils checksum commands by design, not security
+      # primitives, so the weak-hash warnings are false positives here.
+      excludes:
+        - G401 # weak crypto hash (md5/sha1) — intentional for *sum commands
+        - G501 # blocklisted import crypto/md5
+        - G505 # blocklisted import crypto/sha1
+    misspell:
+      locale: US
+    lll:
+      line-length: 120
+      tab-width: 4
+    funlen:
+      lines: 100
+      statements: 60
+    cyclop:
+      max-complexity: 30
+    gocyclo:
+      min-complexity: 30
+    gocognit:
+      min-complexity: 30
+    nestif:
+      min-complexity: 5
+    goconst:
+      min-len: 5
+      min-occurrences: 3
+    nakedret:
+      max-func-lines: 0
+    varnamelen:
+      min-name-length: 2
+      ignore-names: [i, j, k, n, r, w, b, ec, fs, tc, ok, id, db, wg, mu]
+      ignore-type-assert-ok: true
+      ignore-map-index-ok: true
+      ignore-chan-recv-ok: true
+    tagliatelle:
+      case:
+        rules:
+          json: snake
+          yaml: snake
+    wrapcheck:
+      ignore-sigs:
+        - .Errorf(
+        - errors.New(
+        - errors.Join(
+        - .Wrap(
+        - .Wrapf(
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      # Tests get a lighter touch: fixtures, table-driven bulk, and inline
+      # errors are idiomatic there and should not block the build.
+      - path: _test\.go
+        linters:
+          - funlen
+          - dupl
+          - gocognit
+          - cyclop
+          - gocyclo
+          - maintidx
+          - varnamelen
+          - gochecknoglobals
+          - forcetypeassert
+          - errcheck
+          - goconst
+          - lll
+          - errorlint
+          - prealloc
+          - unparam
+          - gosec
+          - dupword
+          - unqueryvet # SELECT * is fine in test SQL
+          - bodyclose  # test HTTP calls that expect an error return a nil body
+          - noctx      # client.Get / http.NewRequest are fine in tests
+      # Example tests intentionally print to stdout for `// Output:` blocks.
+      - path: example_.*_test\.go
+        linters:
+          - forbidigo
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    gofumpt:
+      extra-rules: true
+    goimports:
+      local-prefixes:
+        - github.com/goccy/sheena

@@ -1,0 +1,5 @@
+{
+  "exit": 0,
+  "stdout": "== by name ==\nalice,10\nbob,20\ncarol,30\ndave,10\n== by age numeric ==\nalice,10\ndave,10\nbob,20\ncarol,30\n== by age numeric reverse ==\ncarol,30\nbob,20\nalice,10\ndave,10\n",
+  "stderr": ""
+}

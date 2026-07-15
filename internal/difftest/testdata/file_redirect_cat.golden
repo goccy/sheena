@@ -1,0 +1,5 @@
+{
+  "exit": 0,
+  "stdout": "line1\nline2\nline3\n---\nline3\nline2\nline1\n",
+  "stderr": ""
+}
