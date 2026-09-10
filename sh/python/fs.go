@@ -7,7 +7,7 @@ import (
 	"os"
 	"path"
 
-	pyt "github.com/goccy/go-python"
+	gopythonfs "github.com/goccy/go-python/fs"
 
 	sfs "github.com/goccy/sheena/fs"
 )
@@ -23,7 +23,7 @@ import (
 // or directory the policy refuses (Refuse) is skipped rather than aborting the
 // run: the guest simply does not see it, which is the intended confinement — a
 // single Refuse rule must not make python3 unusable.
-func copySheenaToBase(src sfs.FS, dst *pyt.MemFS) error {
+func copySheenaToBase(src sfs.FS, dst *gopythonfs.MemFS) error {
 	return walkSheena(src, "/", func(p string, e iofs.DirEntry) error {
 		if e.IsDir() {
 			if p == "/" {
@@ -66,7 +66,7 @@ func walkSheena(fsys sfs.FS, dir string, fn func(string, iofs.DirEntry) error) e
 
 // snapshotFiles records the set of regular-file paths currently in fsys (used to
 // capture the stdlib so it can be excluded from the copy-back).
-func snapshotFiles(fsys pyt.FS) (map[string]bool, error) {
+func snapshotFiles(fsys gopythonfs.FS) (map[string]bool, error) {
 	set := map[string]bool{}
 	err := walkBase(fsys, "/", func(p string, isDir bool) error {
 		if !isDir {
@@ -79,7 +79,7 @@ func snapshotFiles(fsys pyt.FS) (map[string]bool, error) {
 
 // copyBaseToSheena copies files from src back into the sandbox filesystem,
 // skipping any path in exclude (the stdlib snapshot).
-func copyBaseToSheena(src pyt.FS, dst sfs.FS, exclude map[string]bool) error {
+func copyBaseToSheena(src gopythonfs.FS, dst sfs.FS, exclude map[string]bool) error {
 	return walkBase(src, "/", func(p string, isDir bool) error {
 		if isDir || exclude[p] {
 			return nil
@@ -98,7 +98,7 @@ func copyBaseToSheena(src pyt.FS, dst sfs.FS, exclude map[string]bool) error {
 	})
 }
 
-func walkBase(fsys pyt.FS, dir string, fn func(path string, isDir bool) error) error {
+func walkBase(fsys gopythonfs.FS, dir string, fn func(path string, isDir bool) error) error {
 	f, err := fsys.OpenFile(dir, os.O_RDONLY, 0)
 	if err != nil {
 		return err

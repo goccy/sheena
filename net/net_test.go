@@ -124,6 +124,42 @@ func TestAllowsSocketHost(t *testing.T) {
 	}
 }
 
+func TestCheckSocketDial(t *testing.T) {
+	ctx := context.Background()
+	// Multi-rule policy with DIFFERENT ports: because the dial hook now supplies
+	// the resolved host, host+port are matched jointly per rule, so one host
+	// cannot be reached on the other host's port (the old cross-rule union leak).
+	a := net.Compile([]*net.AllowPolicy{
+		net.Allow("a.corp").Port(443).AllowPrivateIP(),
+		net.Allow("b.corp").Port(9090).AllowPrivateIP(),
+	}, nil)
+	for _, tc := range []struct {
+		host, ip string
+		port     int
+		ok       bool
+	}{
+		{"a.corp", "10.0.0.5", 443, true},
+		{"a.corp", "10.0.0.5", 9090, false}, // b.corp's port must NOT leak to a.corp
+		{"b.corp", "10.0.0.6", 443, false},  // a.corp's port must NOT leak to b.corp
+		{"b.corp", "10.0.0.6", 9090, true},
+		{"evil.corp", "10.0.0.9", 443, false}, // unlisted host
+	} {
+		err := a.CheckSocketDial(ctx, "tcp", tc.host, tc.ip, tc.port)
+		if (err == nil) != tc.ok {
+			t.Errorf("CheckSocketDial(%s@%s:%d) err=%v, want ok=%v", tc.host, tc.ip, tc.port, err, tc.ok)
+		}
+	}
+	// A private IP under a rule that did not opt into AllowPrivateIP is refused.
+	pub := net.Compile([]*net.AllowPolicy{net.Allow("pub.example").Port(443)}, nil)
+	if err := pub.CheckSocketDial(ctx, "tcp", "pub.example", "10.0.0.1", 443); err == nil {
+		t.Error("private IP without AllowPrivateIP must be refused")
+	}
+	// A literal-IP dial (no resolved host) falls back to the host-less union check.
+	if err := a.CheckSocketDial(ctx, "tcp", "", "10.0.0.5", 443); err != nil {
+		t.Errorf("literal-IP dial on an allowed port should pass: %v", err)
+	}
+}
+
 func TestCheckDialPrivateIPIntersection(t *testing.T) {
 	loop := netip.MustParseAddr("127.0.0.1")
 	// Every allow rule permits private → loopback allowed on the raw-socket path.

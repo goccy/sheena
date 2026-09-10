@@ -5,14 +5,14 @@ import (
 	"os"
 	"testing"
 
-	pyt "github.com/goccy/go-python"
+	gopythonfs "github.com/goccy/go-python/fs"
 
 	sfs "github.com/goccy/sheena/fs"
 )
 
 func TestCopySheenaToBase(t *testing.T) {
 	src := sfs.Mem().Seed(map[string]string{"/a.txt": "A", "/dir/b.txt": "B"})
-	dst, err := pyt.NewStdlibMemFS()
+	dst, err := gopythonfs.NewStdlibMemFS()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func TestCopySheenaToBase(t *testing.T) {
 func TestWalkSheenaError(t *testing.T) {
 	// A Refused subtree is skipped, not fatal: copy-in succeeds and the refused
 	// files simply are not copied into the guest.
-	dst, _ := pyt.NewStdlibMemFS()
+	dst, _ := gopythonfs.NewStdlibMemFS()
 	// Refuse both a directory (skipped during the walk's ReadDir) and a top-level
 	// file (skipped during the per-file ReadFile).
 	skipped := sfs.Mem().
@@ -55,7 +55,7 @@ func TestWalkSheenaError(t *testing.T) {
 		}
 		return nil
 	})
-	dst2, _ := pyt.NewStdlibMemFS()
+	dst2, _ := gopythonfs.NewStdlibMemFS()
 	if err := copySheenaToBase(bad, dst2); err == nil {
 		t.Error("a non-permission read error should propagate")
 	}
@@ -67,7 +67,7 @@ func TestWalkSheenaError(t *testing.T) {
 		}
 		return nil
 	})
-	dst3, _ := pyt.NewStdlibMemFS()
+	dst3, _ := gopythonfs.NewStdlibMemFS()
 	if err := copySheenaToBase(badDir, dst3); err == nil {
 		t.Error("a non-permission ReadDir error should propagate")
 	}
@@ -79,15 +79,15 @@ type failFS struct{}
 
 var errFail = errors.New("fail")
 
-func (failFS) OpenFile(string, int, os.FileMode) (pyt.File, error) { return nil, errFail }
-func (failFS) Mkdir(string, os.FileMode) error                     { return errFail }
-func (failFS) Remove(string) error                                 { return errFail }
-func (failFS) Rename(string, string) error                         { return errFail }
-func (failFS) Stat(string) (os.FileInfo, error)                    { return nil, errFail }
-func (failFS) Lstat(string) (os.FileInfo, error)                   { return nil, errFail }
-func (failFS) Symlink(string, string) error                        { return errFail }
-func (failFS) Readlink(string) (string, error)                     { return "", errFail }
-func (failFS) Link(string, string) error                           { return errFail }
+func (failFS) OpenFile(string, int, os.FileMode) (gopythonfs.File, error) { return nil, errFail }
+func (failFS) Mkdir(string, os.FileMode) error                            { return errFail }
+func (failFS) Remove(string) error                                        { return errFail }
+func (failFS) Rename(string, string) error                                { return errFail }
+func (failFS) Stat(string) (os.FileInfo, error)                           { return nil, errFail }
+func (failFS) Lstat(string) (os.FileInfo, error)                          { return nil, errFail }
+func (failFS) Symlink(string, string) error                               { return errFail }
+func (failFS) Readlink(string) (string, error)                            { return "", errFail }
+func (failFS) Link(string, string) error                                  { return errFail }
 
 func TestWalkBaseError(t *testing.T) {
 	if err := walkBase(failFS{}, "/", func(string, bool) error { return nil }); !errors.Is(err, errFail) {
@@ -104,12 +104,12 @@ func TestWalkBaseError(t *testing.T) {
 // partialFailFS delegates to a real MemFS but fails to open one specific file,
 // to exercise copyBaseToSheena's per-file open-error path.
 type partialFailFS struct {
-	*pyt.MemFS
+	*gopythonfs.MemFS
 
 	badPath string
 }
 
-func (f partialFailFS) OpenFile(name string, flag int, perm os.FileMode) (pyt.File, error) {
+func (f partialFailFS) OpenFile(name string, flag int, perm os.FileMode) (gopythonfs.File, error) {
 	if name == f.badPath {
 		return nil, errFail
 	}
@@ -117,7 +117,7 @@ func (f partialFailFS) OpenFile(name string, flag int, perm os.FileMode) (pyt.Fi
 }
 
 func TestCopyBaseToSheenaOpenError(t *testing.T) {
-	mem, err := pyt.NewStdlibMemFS()
+	mem, err := gopythonfs.NewStdlibMemFS()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestCopyBaseToSheenaOpenError(t *testing.T) {
 }
 
 func TestCopyBaseToSheenaWriteError(t *testing.T) {
-	stdfs, err := pyt.NewStdlibMemFS()
+	stdfs, err := gopythonfs.NewStdlibMemFS()
 	if err != nil {
 		t.Fatal(err)
 	}

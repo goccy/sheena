@@ -14,13 +14,13 @@
 package python
 
 import (
+	"errors"
 	"fmt"
 	"io"
-	"net/netip"
 	"strings"
-	"time"
 
 	pyt "github.com/goccy/go-python"
+	gopythonfs "github.com/goccy/go-python/fs"
 
 	"github.com/goccy/sheena/sh"
 )
@@ -33,8 +33,8 @@ func (pyCmd) Name() string { return "python3" }
 // construction failures that the real (infallible-by-embed) constructors do not
 // produce.
 var (
-	newStdlibMemFS = pyt.NewStdlibMemFS
-	newInterpreter = pyt.NewInterpreter
+	newStdlibMemFS = gopythonfs.NewStdlibMemFS
+	newInterpreter = pyt.New
 )
 
 // Run executes Python source from -c, a script file (read from the sandbox
@@ -63,8 +63,8 @@ func (pyCmd) Run(ec *sh.ExecContext) error {
 		MaxMemoryBytes: int(ec.MaxMemoryBytes),
 		// Deny every subprocess spawn: a spawn runs a HOST binary (the wasm
 		// CPython's posix_spawn escapes the sandbox FS/net policy entirely), so
-		// os.popen / subprocess.Popen must not reach the host. go-python permits
-		// all spawns when this is nil, so an explicit deny is mandatory.
+		// os.popen / subprocess.Popen must not reach the host. go-python already
+		// denies when this is nil; the explicit deny documents the intent.
 		Exec: func(string, []string) bool { return false },
 	}
 	if !usedStdin {
@@ -78,15 +78,28 @@ func (pyCmd) Run(ec *sh.ExecContext) error {
 	}
 	defer func() { _ = interp.Close() }()
 
-	res, evalErr := evalWithInterrupt(ec, interp, source)
+	res, evalErr := evalSource(ec, interp, source)
 	if evalErr != nil {
 		return ec.Fail(1, "python3: %v\n", evalErr)
 	}
 
+	// sys.exit(n) is a clean exit with that status, like the real python3: it is
+	// not an exception to report.
+	exitCode, exited := 0, false
+	if res.Error != nil {
+		exitCode, exited = pyt.ExitCode(res.Error)
+	}
+
 	_, _ = io.WriteString(ec.Stdout, res.Stdout)
 	stderr := res.Stderr
-	if stderr == "" {
-		stderr = res.Error // fall back to the error string if no traceback was captured
+	if stderr == "" && res.Error != nil && !exited {
+		// No traceback was captured on stderr: report the exception ourselves.
+		var perr *pyt.PythonError
+		if errors.As(res.Error, &perr) && perr.Traceback != "" {
+			stderr = perr.Traceback
+		} else {
+			stderr = res.Error.Error() + "\n"
+		}
 	}
 	_, _ = io.WriteString(ec.Stderr, stderr)
 
@@ -97,60 +110,27 @@ func (pyCmd) Run(ec *sh.ExecContext) error {
 	if cerr := copyBaseToSheena(stdfs, ec.FS, stdlib); cerr != nil {
 		return ec.Fail(1, "python3: writing results: %v\n", cerr)
 	}
-	if !res.Ok {
+	switch {
+	case res.Error == nil:
+		return nil
+	case !exited:
 		return sh.Exit(1)
+	case exitCode == 0:
+		return nil
+	default:
+		return sh.Exit(exitCode)
 	}
-	return nil
 }
 
-// interruptRetryInterval is how often the watchdog re-raises KeyboardInterrupt
-// after the context is canceled, until Eval returns. A single Fire can be lost:
-// if the context is already canceled when the interpreter starts (a very short
-// timeout, or slow setup on a loaded/instrumented host consuming the whole
-// budget), the eval-breaker bit is set before Eval installs its thread state and
-// is cleared during startup — so the loop would run unbounded. Re-firing closes
-// that window without depending on when cancellation lands relative to Eval.
-const interruptRetryInterval = 50 * time.Millisecond
-
-// evalWithInterrupt runs the program, firing a KeyboardInterrupt if the context
-// is canceled (which is how the sandbox's timeout stops a runaway script).
-func evalWithInterrupt(ec *sh.ExecContext, interp *pyt.Interpreter, source string) (pyt.EvalResult, error) {
+// evalSource runs the program. Cancellation of ec.Ctx (the sandbox's timeout)
+// raises KeyboardInterrupt inside the interpreter and surfaces as a Go error.
+func evalSource(ec *sh.ExecContext, interp *pyt.Python, source string) (pyt.Result, error) {
 	// If the deadline is already blown before the interpreter even starts, do not
-	// run the program at all — otherwise a lost first interrupt (see below) could
-	// let a runaway script execute past a timeout that has already expired.
+	// run the program at all.
 	if err := ec.Ctx.Err(); err != nil {
-		return pyt.EvalResult{}, err
+		return pyt.Result{}, err
 	}
-
-	interrupter, ierr := interp.PrepareInterrupt()
-	done := make(chan struct{})
-	if ierr == nil {
-		go func() {
-			select {
-			case <-ec.Ctx.Done():
-			case <-done:
-				return
-			}
-			// Cancellation landed: raise KeyboardInterrupt and keep re-raising
-			// until Eval returns, so a single lost delivery cannot leave the
-			// interpreter running unbounded.
-			interrupter.Fire()
-			t := time.NewTicker(interruptRetryInterval)
-			defer t.Stop()
-			for {
-				select {
-				case <-t.C:
-					interrupter.Fire()
-				case <-done:
-					return
-				}
-			}
-		}()
-	}
-	// close(done) even on panic, so the interrupter goroutine cannot leak.
-	defer close(done)
-
-	var res pyt.EvalResult
+	var res pyt.Result
 	var err error
 	// The interpreter runs in this process; a panic from the wasm host layer on
 	// adversarial input would otherwise crash the whole agent. Contain it as a
@@ -161,7 +141,7 @@ func evalWithInterrupt(ec *sh.ExecContext, interp *pyt.Interpreter, source strin
 				err = fmt.Errorf("interpreter panic: %v", r)
 			}
 		}()
-		res, err = interp.Eval(source)
+		res, err = interp.Eval(ec.Ctx, source)
 	}()
 	return res, err
 }
@@ -171,21 +151,18 @@ func evalWithInterrupt(ec *sh.ExecContext, interp *pyt.Interpreter, source strin
 // denies.
 func applyNetPolicy(ec *sh.ExecContext, cfg *pyt.Config) {
 	if ec.Net == nil || !ec.Net.Enabled() {
-		cfg.Dial = func(_, _ string, _ int) bool { return false }
+		cfg.Dial = func(_, _, _ string, _ int) bool { return false }
 		cfg.Resolve = func(_ string) bool { return false }
-		cfg.NetAccess = func(_ string) bool { return false }
 		return
 	}
 	access := ec.Net
 	cfg.Resolve = func(host string) bool { return access.AllowsSocketHost(host) }
-	cfg.Dial = func(network, ipStr string, port int) bool {
-		ip, err := netip.ParseAddr(ipStr)
-		if err != nil {
-			return false
-		}
-		return access.CheckDial(ec.Ctx, network, ip, port) == nil
+	// The dial hook receives the host the guest resolved for this IP, so port
+	// scoping is enforced jointly with the host (per rule) rather than against the
+	// union of all rules' ports.
+	cfg.Dial = func(network, host, ipStr string, port int) bool {
+		return access.CheckSocketDial(ec.Ctx, network, host, ipStr, port) == nil
 	}
-	cfg.NetAccess = func(_ string) bool { return true }
 }
 
 // readSource resolves the program text and reports (source, whether stdin was

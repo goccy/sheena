@@ -3,11 +3,13 @@
 // package so that heavy dependency (the embedded engine) is only compiled and
 // linked into binaries that reference js.JS.
 //
-// The engine is sandboxed by construction: SpiderMonkey exposes no file,
-// network, or subprocess API to a script, the WASI layer denies all filesystem
-// access, the host environment is not leaked, and memory can be hard-capped via
-// the wasm linear-memory limit. A script communicates only through stdin and
-// through print()/console.log output.
+// The engine is sandboxed by construction: a fresh SpiderMonkey exposes no
+// file, network, or subprocess API to a script, and the Node-compatible
+// surface installed here (console, process, require) is fail-closed — every
+// network/subprocess hook is left unset and therefore denies, and no filesystem
+// is attached, so a script communicates only through stdin and through
+// print()/console output. The host environment is not leaked, and memory is
+// hard-capped via the wasm linear-memory limit.
 package js
 
 import (
@@ -16,6 +18,7 @@ import (
 	"strings"
 
 	sm "github.com/goccy/go-spidermonkey"
+	"github.com/goccy/go-spidermonkey/compat/nodejs"
 
 	"github.com/goccy/sheena/sh"
 )
@@ -26,7 +29,7 @@ func (jsCmd) Name() string { return "js" }
 
 // newInterpreter is indirected through a variable so tests can inject the
 // construction failures the real constructor produces only under bad configs.
-var newInterpreter = sm.NewInterpreter
+var newInterpreter = sm.New
 
 // Run executes JavaScript from -e, a script file (read from the sandbox
 // filesystem), or standard input, in a sandboxed wasm SpiderMonkey engine.
@@ -36,13 +39,14 @@ func (jsCmd) Run(ec *sh.ExecContext) error {
 		return sh.Exit(2)
 	}
 
-	cfg := sm.Config{Env: []string{}}
-	// The sandbox's memory cap sizes the wasm linear-memory backstop; the GC
-	// heap must stay at or below a quarter of it so an out-of-memory surfaces as
-	// a catchable JS error rather than aborting the instance.
+	// console.log/console.error write straight to the command's streams. The
+	// Dial/Resolve/Listen/Exec hooks are deliberately left nil (deny all) and no
+	// FS is attached, so the Node surface cannot reach the network, spawn a
+	// process, or see a filesystem.
+	cfg := sm.Config{Env: []string{}, Stdout: ec.Stdout, Stderr: ec.Stderr}
+	// The sandbox's memory cap sizes the wasm linear-memory backstop.
 	if mem := int(ec.MaxMemoryBytes); mem > 0 {
 		cfg.MaxMemoryBytes = mem
-		cfg.MaxHeapBytes = mem / 4
 	}
 	if !usedStdin {
 		cfg.Stdin = ec.Stdin
@@ -54,42 +58,54 @@ func (jsCmd) Run(ec *sh.ExecContext) error {
 	}
 	defer func() { _ = interp.Close() }()
 
-	res, evalErr := evalWithInterrupt(ec, interp, source)
+	rt, err := nodejs.Install(interp)
+	if err != nil {
+		return ec.Fail(1, "js: %v\n", err)
+	}
+	defer func() { _ = rt.Close() }()
+	if err := interp.Global().DefineFunc("print", printTo(ec.Stdout)); err != nil {
+		return ec.Fail(1, "js: %v\n", err)
+	}
+
+	res, evalErr := evalSource(ec, rt, source)
 	if evalErr != nil {
 		return ec.Fail(1, "js: %v\n", evalErr)
 	}
-
-	_, _ = io.WriteString(ec.Stdout, res.Stdout)
-	stderr := res.Stderr
-	if !res.Ok && stderr == "" {
-		stderr = res.Error // fall back to the exception string if nothing was captured
+	if rt.Exited() {
+		// process.exit(n) is a clean exit with that status.
+		if code := rt.ExitCode(); code != 0 {
+			return sh.Exit(code)
+		}
+		return nil
 	}
-	_, _ = io.WriteString(ec.Stderr, stderr)
-
-	if !res.Ok {
+	if res.Error != nil {
+		_, _ = fmt.Fprintln(ec.Stderr, res.Error.Error())
 		return sh.Exit(1)
 	}
 	return nil
 }
 
-// evalWithInterrupt runs the program, firing an interrupt if the context is
-// canceled (which is how the sandbox's timeout stops a runaway script).
-func evalWithInterrupt(ec *sh.ExecContext, interp *sm.Interpreter, source string) (sm.EvalResult, error) {
-	interrupter, ierr := interp.PrepareInterrupt()
-	done := make(chan struct{})
-	if ierr == nil {
-		go func() {
-			select {
-			case <-ec.Ctx.Done():
-				interrupter.Fire()
-			case <-done:
-			}
-		}()
+// printTo returns the classic shell print(): arguments joined by a space,
+// followed by a newline, written to w.
+func printTo(w io.Writer) sm.Func {
+	return func(_ sm.Config, args []sm.Value) (sm.Value, error) {
+		parts := make([]string, len(args))
+		for i, a := range args {
+			parts[i] = a.String()
+		}
+		_, err := io.WriteString(w, strings.Join(parts, " ")+"\n")
+		return sm.Undefined(), err
 	}
-	// close(done) even on panic, so the interrupter goroutine cannot leak.
-	defer close(done)
+}
 
-	var res sm.EvalResult
+// evalSource runs the program to completion (event loop included).
+// Cancellation of ec.Ctx (the sandbox's timeout) interrupts a runaway script
+// and surfaces as a Go error.
+func evalSource(ec *sh.ExecContext, rt *nodejs.Runtime, source string) (sm.Result, error) {
+	if err := ec.Ctx.Err(); err != nil {
+		return sm.Result{}, err
+	}
+	var res sm.Result
 	var err error
 	// The engine runs in this process; a panic from the wasm host layer on
 	// adversarial input would otherwise crash the whole agent. Contain it as a
@@ -100,7 +116,7 @@ func evalWithInterrupt(ec *sh.ExecContext, interp *sm.Interpreter, source string
 				err = fmt.Errorf("interpreter panic: %v", r)
 			}
 		}()
-		res, err = interp.Eval(source)
+		res, err = rt.RunScript(ec.Ctx, source)
 	}()
 	return res, err
 }

@@ -151,12 +151,9 @@ func (a *Access) anyAllowsPort(port int) bool {
 // closed). A purely method-scoped deny is HTTP-specific and does not apply to a
 // raw socket, which carries no HTTP method.
 //
-// Port scoping on the ALLOW side has a known limitation on this path: the dial
-// callback has no host, so [Access.CheckDial] checks the port against the union
-// of all allow rules (see its doc). With a single port-scoped allow rule the port
-// is still enforced exactly; only a policy with multiple allow rules of differing
-// ports can let one allowed host be reached on another allowed host's port. The
-// HTTP path is unaffected (host+port+method are matched jointly per rule).
+// Port scoping is enforced at connect time by [Access.CheckSocketDial], which
+// (given the resolved host) matches host+port jointly per rule, so this
+// host-level gate only needs to admit a host that some allow rule matches.
 func (a *Access) AllowsSocketHost(host string) bool {
 	if a == nil {
 		return false
@@ -207,6 +204,34 @@ func (a *Access) CheckDial(ctx context.Context, network string, ip netip.Addr, p
 		}
 	}
 	return nil
+}
+
+// CheckSocketDial authorizes a raw-socket connection (the python/js path) to
+// (host, ip, port). Unlike CheckDial it is given the host the guest resolved to
+// reach the IP, so it matches host+port JOINTLY per rule via dialRule — closing
+// the cross-rule port union CheckDial falls back to — and applies that rule's
+// SSRF/private-address and custom-dial guards to the concrete IP. A "" host is a
+// literal-IP dial with no name to bind, so it falls back to the host-less union
+// check. Returns nil if the connection is permitted.
+func (a *Access) CheckSocketDial(ctx context.Context, network, host, ip string, port int) error {
+	if !a.Enabled() {
+		return ErrHostNotAllowed
+	}
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ErrHostNotAllowed
+	}
+	if host == "" {
+		return a.CheckDial(ctx, network, addr, port)
+	}
+	r := a.dialRule(host, port)
+	if r == nil {
+		if !a.AllowsHost(host) {
+			return fmt.Errorf("%w: %s", ErrHostNotAllowed, host)
+		}
+		return fmt.Errorf("%w: %d", ErrPortNotAllowed, port)
+	}
+	return r.checkDial(ctx, network, addr, port)
 }
 
 // checkDial applies a single allow rule's socket-level guards (private-address

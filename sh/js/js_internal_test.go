@@ -34,7 +34,7 @@ func execJS(ec *sh.ExecContext) (string, int) {
 func TestConstructionFailure(t *testing.T) {
 	orig := newInterpreter
 	t.Cleanup(func() { newInterpreter = orig })
-	newInterpreter = func(sm.Config) (*sm.Interpreter, error) {
+	newInterpreter = func(sm.Config) (*sm.JS, error) {
 		return nil, errors.New("init failed")
 	}
 
