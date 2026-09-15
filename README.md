@@ -1,3 +1,5 @@
+
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/logo_dark_1024.png">
@@ -161,7 +163,7 @@ is compiled and linked **only** when you reference it:
 | `awk` | `sh/awk` (`awk.Awk`) | goawk |
 | `jq` | `sh/jq` (`jq.Jq`) | gojq |
 | `yq` | `sh/yq` (`yq.Yq`) | goccy/go-yaml |
-| `sqlite` | `sh/sqlite` (`sqlite.Sqlite`) | modernc.org/sqlite (cgo-free) |
+| `sqlite3` | `sh/sqlite` (`sqlite.Sqlite`) | modernc.org/sqlite (cgo-free) |
 | `htmlmd` | `sh/htmlmd` (`htmlmd.HTMLToMarkdown`) | html-to-markdown |
 | `python3` | `sh/python` (`python.Python`) | goccy/go-python |
 | `js` | `sh/js` (`js.JS`) | goccy/go-spidermonkey |
